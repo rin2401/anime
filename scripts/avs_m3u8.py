@@ -61,7 +61,7 @@ from nodriver import cdp
 
 from avs_extract import (
     read_sheet_row, norm_ep, fb_key, ep_sort_key, ep_title, DEFAULT_NUM_EPS,
-    update_sheet_url,
+    update_sheet_url, norm_host,
 )
 
 # Profile Chrome cho nodriver. Chạy song song nhiều tiến trình: set
@@ -248,7 +248,10 @@ async def ensure_episode_list(tab, anime_id=None):
         return False
     print(f"  (trang giới thiệu -> trang xem [{how}]: {link})", flush=True)
     if link != "CLICKED":
-        await tab.get(link)
+        # Link tập có host khác host đang mở (site xoay domain giữa chừng,
+        # 2026-11-29: trang .zone nhãn link sang www.animevietsub.bid chưa
+        # sống DNS) -> rewrite về domain hiện hành trước khi điều hướng.
+        await tab.get(norm_host(link))
     await wait_cf(tab)
     have = False
     for _ in range(10):  # chờ trang xem render danh sách tập

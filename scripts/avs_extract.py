@@ -463,7 +463,10 @@ def ensure_episode_list(driver, timeout=8):
     )
     if link:
         print(f"  (trang giới thiệu -> chuyển sang trang xem: {link})")
-        driver.get(link)
+        # Link tập trên trang có host khác host đang mở (site xoay domain
+        # giữa chừng, 2026-11-29: trang .zone nhãn link sang www.animevietsub.bid
+        # chưa sống DNS) -> rewrite về domain hiện hành trước khi điều hướng.
+        driver.get(norm_host(link))
         wait_cloudflare(driver)
     else:
         print("  (không thấy link tập nào của bộ này trên trang giới thiệu)")
