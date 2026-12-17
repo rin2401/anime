@@ -22,6 +22,18 @@ sed "s|__REPO__|$PWD|g" scripts/com.rin2401.anime-daily.plist > ~/Library/Launch
 launchctl unload ~/Library/LaunchAgents/com.rin2401.anime-daily.plist && rm ~/Library/LaunchAgents/com.rin2401.anime-daily.plist
 ```
 
+## Trạng thái trên Firebase
+
+Mỗi lượt chạy ghi trạng thái lên Realtime Database, để lỗi trên máy vẫn đọc được
+từ xa: `anime/_daily/last` (lượt gần nhất) và `anime/_daily/<YYYY-MM-DD>` (theo
+ngày), mỗi node `{ts, ok, ids_ok, ids_failed, reason, log_url}`. Lượt lỗi đẩy log
+ngày đó lên Storage ở `logs/<YYYY-MM-DD>.log` và để URL trong `log_url`. Key và
+token không bao giờ nằm trong node.
+
+Đọc lại: `https://r3fire.firebaseio.com/anime/_daily/last.json`
+
+Ghi trạng thái hỏng thì script in một dòng ra stderr và vẫn thoát mã khác 0.
+
 ## Trước khi cài
 
 - `scripts/daily_anime.list` đã điền sẵn các dòng RELEASING trong sheet (mỗi dòng
