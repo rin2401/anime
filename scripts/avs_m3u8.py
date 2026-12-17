@@ -39,6 +39,8 @@ CLI:
   uv run python avs_m3u8.py probe <animeId>          # dump m3u8 1 tập (không ghi DB)
   uv run python avs_m3u8.py crawl <animeId> [numEps]  # crawl -> Firebase
   uv run python avs_m3u8.py file <animeId> [numEps] [outDir] [--upload] [--force]
+  # --probe-keys: ghi lại mọi request /seg-key/ của player (17 byte) và thử giải
+  #   mã segment đầu bằng AES-CTR; chỉ để điều tra, không đổi gì khi tắt cờ.
       # tải mp4 (bắt fMP4 player giải mã sẵn) vào outDir (mặc định downloads/).
       # --upload: đẩy luôn lên Firebase Storage (bucket r3fire.appspot.com) và in
       # URL phát được; cần scripts/r3fire.json (service-account key) trong thư mục
@@ -1032,7 +1034,137 @@ FILE_BUILD_JS = r"""(async function(){
 })()"""
 
 
-async def download_episode_file(tab, out_dir, name, timeout_min=25, speed=16):
+# ── --probe-keys: thử xem key từng segment có lấy và dùng lại được không ──────
+# CHỈ chạy khi bật cờ. Không đụng crypto.subtle (site dò wrapper ở đó); chỉ bọc
+# XMLHttpRequest giống RECORDER_JS để đọc body của /seg-key/.
+PROBE_KEYS_JS = r"""(function(){
+  if (window.__skProbe) return 'already';
+  var P = {keys: [], segs: []};
+  window.__skProbe = P;
+  var oo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(m, u){
+    try { this.__skU = String(u); } catch (e) {}
+    return oo.apply(this, arguments);
+  };
+  var os = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function(){
+    var self = this, u = self.__skU || '';
+    try {
+      if (u.indexOf('/seg-key/') >= 0) {
+        self.addEventListener('loadend', function(){
+          try {
+            var b = self.response;
+            var rec = {ok: self.status === 200};
+            if (b && b.byteLength !== undefined) {
+              rec.len = b.byteLength;
+              rec.bytes = Array.prototype.slice.call(new Uint8Array(b));
+            } else {
+              rec.len = b ? String(b).length : -1;
+            }
+            P.keys.push(rec);
+          } catch (e) { P.keys.push({err: String(e)}); }
+        });
+      } else if (u.indexOf('googleusercontent') >= 0) {
+        self.addEventListener('loadend', function(){ P.segs.push(String(u)); });
+      }
+    } catch (e) {}
+    return os.apply(this, arguments);
+  };
+  return 'ok';
+})()"""
+
+PROBE_READ_JS = r"""(function(){
+  var P = window.__skProbe || {keys: [], segs: []};
+  return {keys: P.keys, segs: P.segs};
+})()"""
+
+PROBE_FETCH_JS = r"""(async function(u){
+  var r = await fetch(u);
+  var b = new Uint8Array(await r.arrayBuffer());
+  var n = Math.min(b.length, 65536), s = '';
+  for (var i = 0; i < n; i++) s += String.fromCharCode(b[i]);
+  return {status: r.status, len: b.length, head: btoa(s)};
+})"""
+
+
+async def _probe_keys_report(tab):
+    """In báo cáo key + thử giải mã 1 segment. Không in token/JWT."""
+    import base64
+    import hashlib
+
+    data = await ev(tab, PROBE_READ_JS) or {}
+    keys = data.get("keys") or []
+    segs = data.get("segs") or []
+    print(f"\n[probe-keys] {len(segs)} segment, {len(keys)} request /seg-key/", flush=True)
+
+    bodies, seen = [], {}
+    for k in keys:
+        b = k.get("bytes")
+        if not b:
+            print(f"  key #{len(bodies)}: không đọc được body ({k.get('err') or k.get('len')})",
+                  flush=True)
+            continue
+        h = hashlib.sha256(bytes(b)).hexdigest()[:12]
+        bodies.append(bytes(b))
+        seen.setdefault(h, 0)
+        seen[h] += 1
+    print(f"  {len(bodies)} body đọc được, {len(seen)} body khác nhau "
+          f"({'dùng lại' if len(seen) < len(bodies) else 'mỗi lần một key'})", flush=True)
+    for h, n in seen.items():
+        i = next(j for j, b in enumerate(bodies) if hashlib.sha256(b).hexdigest()[:12] == h)
+        print(f"  key {h}: {len(bodies[i])} byte, {n} lần, 8 byte đầu "
+              f"{bodies[i][:8].hex()}", flush=True)
+
+    if not bodies or not segs:
+        print("  [!] không đủ dữ liệu để thử giải mã", flush=True)
+        return
+
+    raw = await ev(tab, "(async function(u){ var r = await fetch(u); var b = new Uint8Array(await r.arrayBuffer()); var n = Math.min(b.length, 65536), s = ''; for (var i = 0; i < n; i++) s += String.fromCharCode(b[i]); return {status: r.status, len: b.length, head: btoa(s)}; })(%s)" % json.dumps(segs[0]), await_promise=True) or {}
+    if not raw.get("head"):
+        print(f"  [!] không tải được segment đầu ({raw.get('status')})", flush=True)
+        return
+    seg = base64.b64decode(raw["head"])
+    print(f"  segment đầu: {raw.get('len')} byte, {len(seg)} byte đã lấy", flush=True)
+    print(f"  segment 16 byte đầu (nguyên bản): {seg[:16].hex()}", flush=True)
+
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    # Payload là ảnh PNG giả rồi mới tới dữ liệu; thử cả từ đầu và từ sau IEND.
+    starts = [0]
+    i = seg.find(b"IEND")
+    if i >= 0:
+        starts.append(i + 8)
+    ok = False
+    for kb in bodies[:1]:
+        cands = []
+        if len(kb) >= 17:
+            cands.append(("16 byte sau flag", kb[1:17]))
+        if len(kb) >= 16:
+            cands.append(("16 byte đầu", kb[:16]))
+        for name, key in cands:
+            for off in starts:
+                for ctr in (0, 1):
+                    try:
+                        dec = Cipher(algorithms.AES(key), modes.CTR(
+                            ctr.to_bytes(16, "big"))).decryptor()
+                        pt = dec.update(seg[off:off + 65536])
+                    except Exception as e:
+                        print(f"  [!] {name} offset {off}: {e}", flush=True)
+                        continue
+                    ts = len(pt) > 188 and pt[0] == 0x47 and pt[188] == 0x47
+                    box = pt[:8].find(b"ftyp") >= 0 or pt[4:12].find(b"ftyp") >= 0
+                    if ts or box:
+                        ok = True
+                        print(f"  [OK] key {name}, offset {off}, counter {ctr}: "
+                              f"{'TS' if ts else 'fMP4'}, 16 byte đầu {pt[:16].hex()}",
+                              flush=True)
+    if not ok:
+        print("  [MISS] không cách nào ra TS/fMP4 — key không dùng được trực tiếp "
+              "với AES-CTR (có thể phải unmask bằng session material)", flush=True)
+
+
+async def download_episode_file(tab, out_dir, name, timeout_min=25, speed=16,
+                                probe_keys=False):
     """Tải 1 tập thành file mp4 bằng cách bắt dữ liệu ĐÃ GIẢI MÃ của player.
 
     Từ ~2026-12 payload segment bị mã hoá, link lh3 đứng một mình không phát
@@ -1059,6 +1191,8 @@ async def download_episode_file(tab, out_dir, name, timeout_min=25, speed=16):
         print(f"    ...set_download_path lỗi ({e.__class__.__name__})", flush=True)
 
     await ev(tab, FILE_RECORDER_JS)
+    if probe_keys:
+        await ev(tab, PROBE_KEYS_JS)
     await ev(tab, """(function(){
         try { jwplayer().play(true); } catch (e) {}
         var v = document.querySelector('video');
@@ -1104,6 +1238,8 @@ async def download_episode_file(tab, out_dir, name, timeout_min=25, speed=16):
         raise RuntimeError(
             f"file tải về không đủ byte ({got}/{want}) — Chrome chưa ghi xong "
             f"hoặc download bị chặn")
+    if probe_keys:
+        await _probe_keys_report(tab)
     return target, info
 
 
@@ -1365,7 +1501,7 @@ def _ep_already_in_firebase(anime_id, ep):
 
 
 async def download_hls(anime_id, num_eps=DEFAULT_NUM_EPS, out_dir="downloads",
-                       upload=False, force=False):
+                       upload=False, force=False, probe_keys=False):
     """Tải các tập mới nhất thành file mp4 (dùng khi payload đã bị mã hoá).
 
     Tập đã có node trong Firebase thì bỏ qua (trừ khi force=True) — nhờ vậy
@@ -1408,7 +1544,8 @@ async def download_hls(anime_id, num_eps=DEFAULT_NUM_EPS, out_dir="downloads",
                     raise RuntimeError("không thấy iframe player")
                 if not await wait_cf(frame) or not await wait_jwplayer(frame):
                     raise RuntimeError("không qua CF/jwplayer trang player")
-                path, info = await download_episode_file(frame, out_dir, fname)
+                path, info = await download_episode_file(
+                    frame, out_dir, fname, probe_keys=probe_keys)
                 ok += 1
                 print(f"  [OK]   tập {ep}: {path} ({info['bytes']} byte, "
                       f"{info['meta']['duration']:.0f}s, "
@@ -1459,8 +1596,10 @@ def main():
         out = rest[1] if len(rest) > 1 else "downloads"
         up = "--upload" in sys.argv
         force = "--force" in sys.argv
+        probe = "--probe-keys" in sys.argv
         uc.loop().run_until_complete(
-            download_hls(sys.argv[2], num, out, upload=up, force=force))
+            download_hls(sys.argv[2], num, out, upload=up, force=force,
+                         probe_keys=probe))
     else:
         print(__doc__)
 
