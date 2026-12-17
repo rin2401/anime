@@ -38,7 +38,11 @@ mở và KHÔNG đóng browser ngoài khi kết thúc.
 CLI:
   uv run python avs_m3u8.py probe <animeId>          # dump m3u8 1 tập (không ghi DB)
   uv run python avs_m3u8.py crawl <animeId> [numEps]  # crawl -> Firebase
-  uv run python avs_m3u8.py file <animeId> [numEps] [outDir]  # tải mp4
+  uv run python avs_m3u8.py file <animeId> [numEps] [outDir] [--upload]
+      # tải mp4 (bắt fMP4 player giải mã sẵn) vào outDir (mặc định downloads/).
+      # --upload: đẩy luôn lên Firebase Storage (bucket r3fire.appspot.com) và in
+      # URL phát được; cần scripts/r3fire.json (service-account key) trong thư mục
+      # chạy, thiếu thì báo lỗi rõ chứ không chết giữa JWT.
 """
 
 import os
@@ -1082,14 +1086,22 @@ async def download_episode_file(tab, out_dir, name, timeout_min=25, speed=16):
     info = await ev(tab, FILE_BUILD_JS % json.dumps(name), await_promise=True) or {}
     if info.get("err"):
         raise RuntimeError(info["err"])
-    for _ in range(60):
-        if os.path.exists(target) and os.path.getsize(target) > 0:
-            await tab.sleep(1)
-            if os.path.getsize(target) == os.path.getsize(target):
-                break
-        await tab.sleep(2)
-    if not os.path.exists(target):
-        raise RuntimeError(f"Chrome không lưu file vào {out_dir}")
+    # Chờ Chrome ghi ĐỦ đúng số byte của blob (info["bytes"]) rồi mới trả về:
+    # file 400MB ghi xong rất lâu, đọc sớm là upload nhầm file cụt.
+    want = int(info.get("bytes") or 0)
+    if want <= 0:
+        raise RuntimeError("blob rỗng, không có gì để lưu")
+    deadline = _time.time() + 600
+    got = 0
+    while _time.time() < deadline:
+        got = os.path.getsize(target) if os.path.exists(target) else 0
+        if got == want:
+            break
+        await tab.sleep(1)
+    else:
+        raise RuntimeError(
+            f"file tải về không đủ byte ({got}/{want}) — Chrome chưa ghi xong "
+            f"hoặc download bị chặn")
     return target, info
 
 
@@ -1273,6 +1285,11 @@ def _sa_access_token(keyfile="r3fire.json"):
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import padding
 
+    if not os.path.exists(keyfile):
+        raise RuntimeError(
+            f"thiếu {keyfile} trong {os.getcwd()} — cần service-account key của "
+            f"Firebase để upload (tải từ Firebase console > Project settings > "
+            f"Service accounts, lưu thành scripts/{keyfile})")
     sa = json.load(open(keyfile))
     now = int(_t.time())
     header = {"alg": "RS256", "typ": "JWT"}
