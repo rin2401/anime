@@ -1326,13 +1326,17 @@ async def crawl_hls(anime_id, num_eps=DEFAULT_NUM_EPS, attach=True):
                     m3u8_url = await get_m3u8_url(tab_play)
                     if not m3u8_url:
                         raise RuntimeError("no m3u8 trong jwplayer playlist")
-                    # Shield v3 cũ: manifest có #EXT-X-KEY -> hook caps. Shield
-                    # mới (2026-12) không còn #EXT-X-KEY, chờ caps chỉ tốn 30s/ep.
+                    # Shield -> cần hook caps để giải. Nhận diện manifest còn mã
+                    # hoá: raw có segment /chunks/...&_t= (mọi biến thể Shield);
+                    # Shield mới 2026-12 KHÔNG có #EXT-X-KEY nên đừng chỉ check
+                    # dòng đó (bỏ qua caps -> fallback capture thiếu segment).
                     m3u8_text = None
                     decoded = False
                     raw0 = await fetch_text(tab_play, m3u8_url)
                     caps = None
-                    if isinstance(raw0, str) and "#EXT-X-KEY" in raw0:
+                    if isinstance(raw0, str) and (
+                            "/chunks/" in raw0 or "_t=" in raw0
+                            or "#EXT-X-KEY" in raw0):
                         caps = await wait_shield_caps(tab_play)
                     if caps:
                         try:
@@ -1596,10 +1600,10 @@ def main():
         out = rest[1] if len(rest) > 1 else "downloads"
         up = "--upload" in sys.argv
         force = "--force" in sys.argv
-        probe = "--probe-keys" in sys.argv
+        probe_keys_flag = "--probe-keys" in sys.argv
         uc.loop().run_until_complete(
             download_hls(sys.argv[2], num, out, upload=up, force=force,
-                         probe_keys=probe))
+                         probe_keys=probe_keys_flag))
     else:
         print(__doc__)
 
