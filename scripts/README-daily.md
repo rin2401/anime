@@ -10,8 +10,10 @@ Chrome không mở được thì bị kill sau 3600 giây (`DAILY_TIMEOUT` để
 
 ## Cài (một dòng)
 
+Chạy từ thư mục gốc của repo; lệnh tự điền đường dẫn tuyệt đối của repo vào plist:
+
 ```
-cp scripts/com.rin2401.anime-daily.plist ~/Library/LaunchAgents/ && launchctl load ~/Library/LaunchAgents/com.rin2401.anime-daily.plist
+sed "s|__REPO__|$PWD|g" scripts/com.rin2401.anime-daily.plist > ~/Library/LaunchAgents/com.rin2401.anime-daily.plist && launchctl load ~/Library/LaunchAgents/com.rin2401.anime-daily.plist
 ```
 
 ## Gỡ (một dòng)
@@ -22,10 +24,11 @@ launchctl unload ~/Library/LaunchAgents/com.rin2401.anime-daily.plist && rm ~/Li
 
 ## Trước khi cài
 
-- Thêm id anime vào `scripts/daily_anime.list` (mỗi dòng một id). Không có id nào
-  thì script thoát mà không làm gì.
-- Repo phải nằm ở `~/anime` (đường dẫn trong plist). Khác chỗ thì sửa dòng
-  `exec /bin/bash "$HOME/anime/scripts/run_daily.sh"` trong plist.
+- `scripts/daily_anime.list` đã điền sẵn các dòng RELEASING trong sheet (mỗi dòng
+  một id, tên phim ở sau dấu #). Muốn thêm bớt thì sửa file đó; để trống thì script
+  thoát mà không làm gì.
+- Repo nằm ở đâu cũng được: `run_daily.sh` tự lấy thư mục gốc từ vị trí của nó,
+  còn lệnh cài ở trên điền đường dẫn đó vào plist (`__REPO__`), không phải sửa tay.
 - `scripts/r3fire.json` phải có trong repo (đã gitignore), vì `--upload` cần nó.
 - Plist chạy 9:00 sáng mỗi ngày (`StartCalendarInterval`). Máy ngủ qua giờ đó thì
   launchd chạy bù đúng một lần khi thức, không dồn thành nhiều lượt.
