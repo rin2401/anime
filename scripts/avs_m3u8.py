@@ -1417,6 +1417,22 @@ async def download_hls(anime_id, num_eps=DEFAULT_NUM_EPS, out_dir="downloads",
                     try:
                         url = upload_to_storage(path, f"anime/{anime_id}/{fname}")
                         print(f"         -> {url}", flush=True)
+                        # Trỏ node của tập vào file mp4 vừa đẩy: player của site
+                        # thấy file chứa ".mp4" là phát thẳng bằng <video>, nên
+                        # không cần sửa gì ở frontend.
+                        try:
+                            from fire import db
+
+                            db.reference(f"anime/{anime_id}/{fb_key(ep)}").update({
+                                "id": ep,
+                                "title": ep_title(name, ep),
+                                "file": url,
+                                "type": "mp4",
+                            })
+                            print("         -> đã trỏ node Firebase vào mp4", flush=True)
+                        except Exception as e:
+                            print(f"  [!] đẩy file xong nhưng không ghi được node: {e}",
+                                  flush=True)
                     except Exception as e:
                         fail += 1
                         print(f"  [UPLOAD LỖI] tập {ep}: {e}", flush=True)
