@@ -1,3 +1,9 @@
 # Anime id chạy hằng ngày, mỗi dòng một id. Dòng bắt đầu bằng # là chú thích.
-# Thêm id của bạn vào đây, ví dụ:
-# 185874
+# Lấy từ các dòng RELEASING trong sheet (có url animevietsub).
+
+21  # One Piece
+185874  # BLEACH: Sennen Kessen-hen - Kashin-tan
+195604  # Black Clover 2nd Season
+178789  # Mushoku Tensei III: Isekai Ittara Honki Dasu
+189123  # Ao no Hako Season 2
+195516  # Kusuriya no Hitorigoto 3rd Season
