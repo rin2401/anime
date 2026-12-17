@@ -38,11 +38,13 @@ mở và KHÔNG đóng browser ngoài khi kết thúc.
 CLI:
   uv run python avs_m3u8.py probe <animeId>          # dump m3u8 1 tập (không ghi DB)
   uv run python avs_m3u8.py crawl <animeId> [numEps]  # crawl -> Firebase
-  uv run python avs_m3u8.py file <animeId> [numEps] [outDir] [--upload]
+  uv run python avs_m3u8.py file <animeId> [numEps] [outDir] [--upload] [--force]
       # tải mp4 (bắt fMP4 player giải mã sẵn) vào outDir (mặc định downloads/).
       # --upload: đẩy luôn lên Firebase Storage (bucket r3fire.appspot.com) và in
       # URL phát được; cần scripts/r3fire.json (service-account key) trong thư mục
       # chạy, thiếu thì báo lỗi rõ chứ không chết giữa JWT.
+      # Tập đã có node anime/<id>/<ep> trong Firebase thì BỎ QUA (im lặng) trừ khi
+      # --force — để chạy hằng ngày không tải lại tập cũ.
 """
 
 import os
@@ -1351,8 +1353,23 @@ def upload_to_storage(path, name, bucket="r3fire.appspot.com", keyfile="r3fire.j
             + urllib.parse.quote(obj, safe="") + f"?alt=media&token={dl}")
 
 
-async def download_hls(anime_id, num_eps=DEFAULT_NUM_EPS, out_dir="downloads", upload=False):
-    """Tải các tập mới nhất thành file mp4 (dùng khi payload đã bị mã hoá)."""
+def _ep_already_in_firebase(anime_id, ep):
+    """Tập này đã có node anime/<id>/<ep> trong Firebase chưa (node crawl_hls ghi).
+
+    Dùng cho chạy hằng ngày: có rồi thì bỏ qua, khỏi tải lại cùng một tập."""
+    from fire import db
+
+    key = fb_key(ep)
+    node = db.reference(f"anime/{anime_id}/{key}").get()
+    return bool(node)
+
+
+async def download_hls(anime_id, num_eps=DEFAULT_NUM_EPS, out_dir="downloads",
+                       upload=False, force=False):
+    """Tải các tập mới nhất thành file mp4 (dùng khi payload đã bị mã hoá).
+
+    Tập đã có node trong Firebase thì bỏ qua (trừ khi force=True) — nhờ vậy
+    chạy hằng ngày không tải lại tập cũ, và ngày không có gì mới thì im lặng."""
     anime_id = str(anime_id)
     row = read_sheet_row(anime_id)
     if not row or "animevietsub" not in (row.get("url") or ""):
@@ -1370,9 +1387,17 @@ async def download_hls(anime_id, num_eps=DEFAULT_NUM_EPS, out_dir="downloads", u
         eps.sort(key=ep_sort_key, reverse=True)
         if num_eps:
             eps = eps[:int(num_eps)]
-        ok = fail = 0
+        ok = fail = skipped = 0
         for x in eps:
             ep = x["ep"]
+            if not force:
+                try:
+                    if _ep_already_in_firebase(anime_id, ep):
+                        skipped += 1
+                        continue
+                except Exception as e:
+                    print(f"  [!] không kiểm tra được Firebase ({e}) — cứ tải",
+                          flush=True)
             fname = f"{anime_id}-{ep:02d}.mp4" if isinstance(ep, int) else f"{anime_id}-{ep}.mp4"
             try:
                 await tab.get(x["href"])
@@ -1398,7 +1423,9 @@ async def download_hls(anime_id, num_eps=DEFAULT_NUM_EPS, out_dir="downloads", u
             except Exception as e:
                 fail += 1
                 print(f"  [MISS] tập {ep}: {e}", flush=True)
-        print(f"\nTổng: {len(eps)} tập | OK {ok} | miss {fail}", flush=True)
+        if ok or fail or not skipped:
+            print(f"\nTổng: {len(eps)} tập | OK {ok} | miss {fail}"
+                  + (f" | bỏ qua {skipped}" if skipped else ""), flush=True)
     finally:
         stop_browser(browser, DEBUG_PORT)
 
@@ -1415,7 +1442,9 @@ def main():
         num = rest[0] if rest else DEFAULT_NUM_EPS
         out = rest[1] if len(rest) > 1 else "downloads"
         up = "--upload" in sys.argv
-        uc.loop().run_until_complete(download_hls(sys.argv[2], num, out, upload=up))
+        force = "--force" in sys.argv
+        uc.loop().run_until_complete(
+            download_hls(sys.argv[2], num, out, upload=up, force=force))
     else:
         print(__doc__)
 
