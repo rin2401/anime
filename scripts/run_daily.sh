@@ -44,6 +44,9 @@ if ! git pull --ff-only --quiet >>"$LOG" 2>&1; then
 fi
 
 rc_all=0
+ok_n=0
+fail_n=0
+reason=""
 for id in "${ids[@]}"; do
   out="$(mktemp "${TMPDIR:-/tmp}/anime-daily.XXXXXX")"
   set -m
@@ -57,21 +60,41 @@ for id in "${ids[@]}"; do
   set +m
 
   if [ $rc -eq 0 ]; then
+    ok_n=$((ok_n + 1))
     # không có gì mới -> python không in gì -> im lặng
     if [ -s "$out" ]; then
       { echo "== $(date '+%F %T') anime $id"; cat "$out"; } >>"$LOG"
     fi
   else
     rc_all=$rc
-    if [ $rc -ge 124 ]; then
+    fail_n=$((fail_n + 1))
+    if [ $rc -ge 124 ] || [ $rc -eq 143 ]; then
       why="quá ${RUN_TIMEOUT}s (Chrome treo?)"
     else
       why="exit $rc"
     fi
+    [ -z "$reason" ] && reason="anime $id: $why"
     { echo "== $(date '+%F %T') anime $id LỖI ($why)"; cat "$out"; } >>"$LOG"
     printf '%s LỖI: crawl anime %s thất bại (%s) - xem %s\n' \
       "$(date '+%F %T')" "$id" "$why" "$LOG" >&2
   fi
   rm -f "$out"
 done
+
+# Ghi trạng thái lên Firebase để lỗi trên máy này còn đọc được từ xa.
+# Chạy SAU khi crawl xong, không bao giờ chặn hay làm chậm phần crawl.
+status_args=(--ids-ok "$ok_n" --ids-failed "$fail_n" --date "$(date '+%F')")
+if [ "$rc_all" -eq 0 ]; then
+  status_args=(--ok "${status_args[@]}")
+else
+  status_args=(--failed "${status_args[@]}" --reason "$reason" --log-file "$LOG")
+fi
+status_rc=0
+( cd "$REPO/scripts" && uv run python daily_status.py "${status_args[@]}" ) || status_rc=$?
+if [ "$status_rc" -ne 0 ]; then
+  printf '%s LỖI: không ghi được trạng thái lên Firebase (exit %s) - lượt chạy này chỉ có trong %s\n' \
+    "$(date '+%F %T')" "$status_rc" "$LOG" >&2
+  [ "$rc_all" -eq 0 ] && rc_all=$status_rc
+fi
+
 exit $rc_all
