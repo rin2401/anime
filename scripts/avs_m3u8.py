@@ -5,11 +5,13 @@ binaries khớp từng version Chrome (hay vỡ) và đã bị bỏ khỏi env. 
 (cùng tác giả, điều khiển Chrome qua CDP, không cần chromedriver) vượt CF
 googleapiscdn ổn — avs_capture.py đã chạy pattern này.
 
-Flow: sheet -> trang xem AVS -> POST /ajax/player 'api' -> player_url
-googleapiscdn (host xoay: stream., storage., ...) -> tab player (qua CF,
-inject SHIELD_HOOK trước khi load) -> jwplayer().getPlaylist() -> url m3u8
-(path tương đối, resolve theo origin TRANG player kèm param fc=<base64 host>
-— server check khớp host) -> lưu text m3u8 vào Firebase cho artplayer/.
+Flow: sheet -> trang xem AVS -> danh sách tập (li.episode) -> trang TẬP
+/tap-XX-<epId>.html -> iframe player googleapiscdn mà trang tập tự nhúng
+(trang player KHÔNG chịu load top-level: request ngoài iframe trả "Video chỉ
+có thể phát trong iframe.", kể cả khi Referer là trang AVS) -> inject
+SHIELD_HOOK vào chính session của iframe rồi reload frame -> jwplayer()
+.getPlaylist() -> url m3u8 (path tương đối, resolve theo origin TRANG player)
+-> lưu text m3u8 vào Firebase cho artplayer/.
 
 Shield v3 (từ ~2026-08): manifest thật bị mã hoá 2 lớp, player tự giải mã
 trong page rồi mới phát được — script bắt kết quả trung gian qua hook rồi
@@ -36,6 +38,7 @@ mở và KHÔNG đóng browser ngoài khi kết thúc.
 CLI:
   uv run python avs_m3u8.py probe <animeId>          # dump m3u8 1 tập (không ghi DB)
   uv run python avs_m3u8.py crawl <animeId> [numEps]  # crawl -> Firebase
+  uv run python avs_m3u8.py file <animeId> [numEps] [outDir]  # tải mp4
 """
 
 import os
@@ -279,6 +282,7 @@ async def list_episodes(tab):
             var out = [];
             for (var i = 0; i < as.length; i++) {
                 out.push({hash: as[i].dataset.hash, id: as[i].dataset.id,
+                          href: as[i].href,
                           text: (as[i].textContent || '').trim()});
             }
             return {n: out.length, eps: out};
@@ -294,7 +298,8 @@ async def list_episodes(tab):
         if ep is None or ep in seen:
             continue
         seen.add(ep)
-        eps.append({"ep": ep, "hash": x["hash"], "id": x["id"]})
+        eps.append({"ep": ep, "hash": x["hash"], "id": x["id"],
+                    "href": x.get("href")})
     return eps
 
 
@@ -340,15 +345,43 @@ async def wait_jwplayer(tab, timeout=90):
     return False
 
 
-async def open_player_tab(browser, player_url, base):
-    """Tab mới cho trang player googleapiscdn (tab xem giữ nguyên để gọi ajax).
-    Inject SHIELD_HOOK trước khi load (hook sống qua các lần navigate sau của
-    tab này). Điều hướng qua cdp.page.navigate kèm referrer như iframe từ trang xem."""
-    tab = await browser.get("about:blank", new_tab=True)
-    await tab.send(cdp.page.enable())
-    await tab.send(cdp.page.add_script_to_evaluate_on_new_document(source=SHIELD_HOOK))
-    await tab.send(cdp.page.navigate(url=player_url, referrer=base))
-    return tab
+async def open_player_frame(tab, timeout=45):
+    """iframe player (googleapiscdn) mà trang tập của AVS tự nhúng — dùng như tab.
+
+    Trang player CHỈ chịu load trong iframe: mở top-level (tab riêng, kể cả khi
+    gửi Referer là trang AVS) server trả "Video chỉ có thể phát trong iframe.",
+    jwplayer không bao giờ init. Vì vậy phải dùng đúng iframe của site thay vì
+    mở tab riêng như trước.
+
+    SHIELD_HOOK phải có TRƯỚC khi avs-loader chạy, mà addScriptToEvaluate...
+    đăng ký trên tab cha KHÔNG áp vào iframe cross-origin (OOPIF là target
+    riêng): đăng ký hook trên chính session của frame rồi reload frame 1 lần.
+    """
+    for _ in range(timeout):
+        for fr in await tab.get_frames():
+            url = getattr(fr.target, "url", "") or ""
+            if "googleapiscdn" not in url or "/player/" not in url:
+                continue
+            try:
+                await fr.send(cdp.page.enable())
+                await fr.send(
+                    cdp.page.add_script_to_evaluate_on_new_document(source=SHIELD_HOOK))
+                # reload trong chính context của frame (page.reload bị từ chối
+                # trên OOPIF: "Command can only be executed on top-level targets")
+                await ev(fr, "location.reload(); 1")
+            except Exception as e:
+                print(f"    ...hook iframe player lỗi ({e.__class__.__name__}), "
+                      f"thử frame khác", flush=True)
+                continue
+            for _ in range(15):
+                await tab.sleep(1)
+                for f2 in await tab.get_frames():
+                    u2 = getattr(f2.target, "url", "") or ""
+                    if "googleapiscdn" in u2 and "/player/" in u2:
+                        return f2
+            return fr
+        await tab.sleep(1)
+    return None
 
 
 async def get_m3u8_url(tab):
@@ -707,15 +740,19 @@ async def probe(anime_id):
         ep = eps[0]
         print("tập:", ep["ep"], flush=True)
 
-        api = await ajax_player(tab, ep, "api")
-        player_url = api.get("link", "") if isinstance(api, dict) else ""
-        print("playTech:", isinstance(api, dict) and api.get("playTech"), flush=True)
-        print("player_url:", (player_url or "")[:90], "...", flush=True)
-        if not player_url or "googleapiscdn" not in player_url:
-            print("=> KHÔNG có player googleapiscdn trong api response.", flush=True)
+        ep_url = ep.get("href")
+        print("ep_url:", (ep_url or "")[:100], flush=True)
+        if not ep_url:
+            print("=> không có href trang tập", flush=True)
             return
-
-        tab_play = await open_player_tab(browser, player_url, base)
+        await tab.get(ep_url)
+        if not await wait_cf(tab):
+            print("=> KHÔNG qua được CF trang tập", flush=True)
+            return
+        tab_play = await open_player_frame(tab)
+        if tab_play is None:
+            print("=> KHÔNG thấy iframe player googleapiscdn", flush=True)
+            return
         if not await wait_cf(tab_play) or not await wait_jwplayer(tab_play):
             print("=> KHÔNG qua được CF/jwplayer trang player", flush=True)
             return
@@ -753,12 +790,309 @@ async def probe(anime_id):
         print("\n--- FINAL m3u8 (first 800) ---", flush=True)
         print(final[:800], flush=True)
         print(f"\nFINAL: {nseg} segment | hosts: {_seg_hosts(final)}", flush=True)
+        probs = _manifest_problems(final)
+        print("MANIFEST:", ("OK" if not probs else "KHÔNG DÙNG ĐƯỢC — " + "; ".join(probs)),
+              flush=True)
         print("DONE", flush=True)
     finally:
         stop_browser(browser, DEBUG_PORT)
 
 
 # ───────────────────────────────── crawl ─────────────────────────────────────
+def _manifest_problems(text):
+    """Lỗi khiến manifest không phát được ở frontend (artplayer).
+
+    Segment phải là URL tuyệt đối đã resolve (lh3.googleusercontent...). Nếu
+    còn trỏ về host player hoặc /chunks/ thì manifest là bản Shield CHƯA giải —
+    ghi vào Firebase chỉ tạo tập không phát được, nên coi như miss."""
+    bad, n = [], 0
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        n += 1
+        if not s.startswith("http"):
+            bad.append(f"segment không phải URL tuyệt đối ({s[:50]})")
+            continue
+        host = s.split("/")[2] if "//" in s else ""
+        if "googleapiscdn" in host or "/chunks/" in s:
+            bad.append(f"segment chưa resolve về lh3 ({host})")
+    if not n:
+        bad.append("manifest không có segment nào")
+    return bad[:3]
+
+
+RECORDER_JS = r"""(function(){
+  if (window.__segRec) return 'already';
+  window.__segRec = {urls: [], on: true};
+  var rec = window.__segRec;
+  function push(u){
+    try {
+      if (!rec.on) return;
+      u = String(u);
+      if (u.indexOf('lh3.googleusercontent') < 0) return;
+      if (rec.urls.indexOf(u) < 0) rec.urls.push(u);
+    } catch (e) {}
+  }
+  var oo = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(m, u){
+    try { this.__avsU = String(u); } catch (e) {}
+    return oo.apply(this, arguments);
+  };
+  var os = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function(){
+    try { if (this.__avsU) push(this.__avsU); } catch (e) {}
+    return os.apply(this, arguments);
+  };
+  var of = window.fetch;
+  window.fetch = function(a, b){
+    try { push((typeof a === 'string') ? a : (a && a.url)); } catch (e) {}
+    return of.apply(this, arguments);
+  };
+  return 'ok';
+})()"""
+
+
+def _frag_starts(text):
+    """Thời điểm bắt đầu từng fragment theo #EXTINF của manifest."""
+    starts, t = [], 0.0
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s.startswith("#EXTINF:"):
+            continue
+        try:
+            d = float(s.split(":", 1)[1].split(",")[0])
+        except ValueError:
+            d = 0.0
+        starts.append(t)
+        t += d
+    return starts
+
+
+async def capture_segment_urls(tab, manifest_text, max_sec=600):
+    """Lấy URL segment cuối (lh3) bằng cách để CHÍNH PLAYER tải từng fragment.
+
+    Từ ~2026-12 manifest trả về chỉ có URL /chunks/...&_t=<token>; loader của
+    site (avs-loader, AvsPlaylistLoader/AvsEncryptedLoader) tự đổi từng segment
+    sang lh3.googleusercontent rồi mới request — fetch thẳng URL /chunks/ trả
+    403 'Missing segment token', nên không tự resolve được nữa. Cách bền nhất:
+    gắn recorder vào XHR/fetch của trang player rồi seek lần lượt qua từng
+    fragment (theo #EXTINF); hls.js request fragment ở đúng vị trí seek, recorder
+    ghi lại URL theo thứ tự. Trả list URL — bên gọi so số lượng với số segment.
+    """
+    starts = _frag_starts(manifest_text)
+    if not starts:
+        return []
+    await ev(tab, RECORDER_JS)
+    urls = await ev(tab, """(async function(){
+        var starts = %s;
+        var rec = window.__segRec;
+        var v = document.querySelector('video');
+        if (!v) return rec ? rec.urls : [];
+        try { jwplayer().play(true); } catch (e) {}
+        v.muted = true;
+        var sleep = function(ms){ return new Promise(function(r){ setTimeout(r, ms); }); };
+        for (var i = 0; i < starts.length; i++) {
+            var before = rec.urls.length;
+            try { v.currentTime = starts[i] + 0.2; } catch (e) {}
+            var waited = 0;
+            while (rec.urls.length === before && waited < 1500) {
+                await sleep(100);
+                waited += 100;
+            }
+            if (i %% 25 === 0) {
+                console.log('seg ' + i + '/' + starts.length + ' -> ' + rec.urls.length);
+            }
+        }
+        return rec.urls;
+    })()""" % json.dumps(starts), await_promise=True) or []
+    print(f"    ...player tải {len(urls)}/{len(starts)} segment", flush=True)
+    return urls
+
+
+def check_payload(url, timeout=20):
+    """Segment sau khi tải có thật sự phát được không.
+
+    Từ ~2026-12 site mã hoá luôn PAYLOAD của từng segment (khoá suy ra trong
+    player qua _avsDeriveSegKey/_avsDeriveSegIv). Tải URL lh3 về chỉ được byte
+    ngẫu nhiên, không phải TS/NAL — manifest khi đó vẫn "sạch" (toàn URL lh3)
+    nhưng artplayer không phát được, nên phải kiểm tra byte đầu trước khi ghi.
+    lh3.googleusercontent.com tải trực tiếp được từ ngoài (CORS mở), 128 byte
+    đầu là PNG prefix nên bỏ qua."""
+    import requests
+
+    try:
+        r = requests.get(url, headers={"Range": "bytes=128-1087"}, timeout=timeout)
+        if r.status_code not in (200, 206):
+            return {"ok": False, "why": f"HTTP {r.status_code}"}
+        b = r.content
+        if not b:
+            return {"ok": False, "why": "segment rỗng"}
+        ts = sum(1 for i in range(0, max(0, len(b) - 188), 188) if b[i] == 0x47)
+        nal_type = (b[0] >> 1) & 0x3F
+        nal = nal_type in (32, 33, 34, 19, 20, 1, 5, 6)
+        if ts > 2 or nal:
+            return {"ok": True, "ts": ts, "nal": nal}
+        return {"ok": False, "why": "payload không phải TS/NAL (segment bị mã hoá?)",
+                "head": list(b[:8])}
+    except Exception as e:
+        return {"ok": False, "why": f"tải lỗi: {e.__class__.__name__}"}
+
+
+def rebuild_manifest(text, urls):
+    """Ghép manifest gốc với URL segment lấy từ player: giữ #EXTINF, thay
+    từng dòng segment theo đúng thứ tự."""
+    out, i = [], 0
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            out.append(s)
+            continue
+        if i >= len(urls):
+            raise RuntimeError("thiếu URL segment từ player (%d/%d)" % (i, len(urls)))
+        out.append(urls[i])
+        i += 1
+    if i != len(urls):
+        raise RuntimeError("thừa URL segment từ player (%d/%d)" % (i, len(urls)))
+    return "\n".join(out) + "\n"
+
+
+FILE_RECORDER_JS = r"""(function(){
+  if (window.__avsFile) return 'already';
+  window.__avsFile = {seq: 0, groups: {}, last: Date.now(), result: null};
+  var proto = window.SourceBuffer && window.SourceBuffer.prototype;
+  if (!proto || !proto.appendBuffer) return 'no SourceBuffer';
+  var orig = proto.appendBuffer;
+  proto.appendBuffer = function(buf){
+    try {
+      if (!this.__capId) this.__capId = 'sb' + (++window.__avsFile.seq);
+      var g = window.__avsFile.groups[this.__capId]
+           || (window.__avsFile.groups[this.__capId] = []);
+      g.push(new Blob([buf]));
+      window.__avsFile.last = Date.now();
+    } catch (e) {}
+    return orig.apply(this, arguments);
+  };
+  return 'ok';
+})()"""
+
+
+FILE_STATE_JS = """(function(){
+  var st = window.__avsFile, v = document.querySelector('video');
+  if (!st) return {err: 'no recorder'};
+  var bytes = 0, parts = 0;
+  Object.keys(st.groups).forEach(function(k){
+    st.groups[k].forEach(function(b){ bytes += b.size; parts++; });
+  });
+  return {cur: v ? v.currentTime : 0, dur: v ? (v.duration || 0) : 0,
+          bytes: bytes, parts: parts, groups: Object.keys(st.groups).length};
+})()"""
+
+
+FILE_BUILD_JS = r"""(async function(){
+  var st = window.__avsFile;
+  var name = %s;
+  var bestKey = null, bestBytes = 0;
+  Object.keys(st.groups).forEach(function(k){
+    var b = st.groups[k].reduce(function(a,x){ return a + x.size; }, 0);
+    if (b > bestBytes) { bestBytes = b; bestKey = k; }
+  });
+  if (!bestKey) return {err: 'không có fragment nào'};
+  var g = st.groups[bestKey];
+  async function isFtyp(b){ var h = new Uint8Array(await b.slice(0, 8).arrayBuffer());
+    return h[4] === 0x66 && h[5] === 0x74 && h[6] === 0x79 && h[7] === 0x70; }
+  var init = null, media = [];
+  for (var i = 0; i < g.length; i++) {
+    if (await isFtyp(g[i])) { if (!init) init = g[i]; continue; }
+    media.push(g[i]);
+  }
+  var list = init ? [init].concat(media) : media;
+  var blob = new Blob(list, {type: 'video/mp4'});
+  var url = URL.createObjectURL(blob);
+  var nv = document.createElement('video');
+  nv.muted = true; nv.src = url;
+  await new Promise(function(r){ nv.onloadedmetadata = r; nv.onerror = r; setTimeout(r, 6000); });
+  var meta = {duration: nv.duration, w: nv.videoWidth, h: nv.videoHeight,
+              err: nv.error ? nv.error.code : null};
+  if (!meta.w || !meta.h || !(meta.duration > 0) || meta.err)
+    return {err: 'file dựng ra không phát được', meta: meta, bytes: bestBytes};
+  var a = document.createElement('a');
+  a.href = url; a.download = name; a.style.display = 'none';
+  document.body.appendChild(a); a.click();
+  return {ok: true, name: name, bytes: blob.size, meta: meta, parts: media.length,
+          init: init ? init.size : 0};
+})()"""
+
+
+async def download_episode_file(tab, out_dir, name, timeout_min=25, speed=16):
+    """Tải 1 tập thành file mp4 bằng cách bắt dữ liệu ĐÃ GIẢI MÃ của player.
+
+    Từ ~2026-12 payload segment bị mã hoá, link lh3 đứng một mình không phát
+    được ở đâu ngoài player của site. Nhưng player giải mã rồi transmux sang
+    fMP4 và đẩy vào SourceBuffer — bắt đúng chỗ đó là có dữ liệu sạch:
+      - gắn recorder vào SourceBuffer.prototype.appendBuffer (Blob, Chrome giữ
+        trên đĩa) — TUYỆT ĐỐI không đụng crypto.subtle: site dò wrapper ở đó và
+        thay player bằng màn hình "Developer Tools đang mở".
+      - cho video chạy nhanh (playbackRate) tới gần hết tập.
+      - gom theo từng SourceBuffer (mỗi lần load nguồn tạo 1 cái; trộn init
+        của cái này với fragment của cái kia là ra file không phát được), lấy
+        init 'ftyp' + toàn bộ fragment của nhóm nhiều dữ liệu nhất.
+      - kiểm tra file dựng ra có duration/kích thước thật rồi mới bấm download.
+    Trả (path, info) hoặc raise nếu thiếu dữ liệu / player đứng."""
+    import time as _time
+
+    os.makedirs(out_dir, exist_ok=True)
+    target = os.path.join(out_dir, name)
+    if os.path.exists(target):
+        os.remove(target)
+    try:
+        await tab.set_download_path(out_dir)
+    except Exception as e:
+        print(f"    ...set_download_path lỗi ({e.__class__.__name__})", flush=True)
+
+    await ev(tab, FILE_RECORDER_JS)
+    await ev(tab, """(function(){
+        try { jwplayer().play(true); } catch (e) {}
+        var v = document.querySelector('video');
+        if (v) { v.muted = true; v.playbackRate = %s; v.play(); }
+        return 1;
+    })()""" % speed)
+
+    dur, last_cur, stall, t0 = 0.0, -1.0, 0, _time.time()
+    while _time.time() - t0 < timeout_min * 60:
+        await tab.sleep(5)
+        st = await ev(tab, FILE_STATE_JS) or {}
+        if st.get("err"):
+            raise RuntimeError(st["err"])
+        dur = st.get("dur") or dur
+        cur = st.get("cur") or 0.0
+        if cur > last_cur + 0.5:
+            last_cur, stall = cur, 0
+        else:
+            stall += 5
+        if dur and cur >= dur - 15:
+            break
+        if stall >= 60:
+            raise RuntimeError(f"player đứng ở {cur:.0f}s/{dur:.0f}s")
+    else:
+        raise RuntimeError(f"quá thời gian ({timeout_min} phút) ở {last_cur:.0f}s/{dur:.0f}s")
+
+    info = await ev(tab, FILE_BUILD_JS % json.dumps(name), await_promise=True) or {}
+    if info.get("err"):
+        raise RuntimeError(info["err"])
+    for _ in range(60):
+        if os.path.exists(target) and os.path.getsize(target) > 0:
+            await tab.sleep(1)
+            if os.path.getsize(target) == os.path.getsize(target):
+                break
+        await tab.sleep(2)
+    if not os.path.exists(target):
+        raise RuntimeError(f"Chrome không lưu file vào {out_dir}")
+    return target, info
+
+
 async def crawl_hls(anime_id, num_eps=DEFAULT_NUM_EPS, attach=True):
     """Crawl m3u8 -> Firebase. Theo schema artplayer:
     animevietsub/{epId} = {title, m3u8}; anime/{anime_id}/{ep} = {id,title,file,type:hls}
@@ -826,24 +1160,30 @@ async def crawl_hls(anime_id, num_eps=DEFAULT_NUM_EPS, attach=True):
             last_err = None
             for attempt in range(1, 4):
                 try:
-                    api = await ajax_player(tab, x, "api")
-                    player_url = api.get("link", "") if isinstance(api, dict) else ""
-                    if not player_url or "googleapiscdn" not in player_url:
-                        raise RuntimeError("no player googleapiscdn (playTech=%s)" %
-                                           (isinstance(api, dict) and api.get("playTech")))
+                    # Trang player không load top-level được -> mở trang TẬP của
+                    # AVS rồi lấy iframe player nó tự nhúng (xem open_player_frame).
+                    ep_url = x.get("href")
+                    if not ep_url:
+                        raise RuntimeError("thiếu href trang tập")
+                    await tab.get(ep_url)
+                    if not await wait_cf(tab):
+                        raise RuntimeError("không qua CF trang tập")
+                    tab_play = await open_player_frame(tab)
                     if tab_play is None:
-                        tab_play = await open_player_tab(browser, player_url, base)
-                    else:
-                        await tab_play.send(cdp.page.navigate(url=player_url, referrer=base))
+                        raise RuntimeError("không thấy iframe player googleapiscdn")
                     if not await wait_cf(tab_play) or not await wait_jwplayer(tab_play):
                         raise RuntimeError("không qua CF/jwplayer trang player")
                     m3u8_url = await get_m3u8_url(tab_play)
                     if not m3u8_url:
                         raise RuntimeError("no m3u8 trong jwplayer playlist")
-                    # Shield v3: ưu tiên giải mã qua caps; fallback resolve như cũ
+                    # Shield v3 cũ: manifest có #EXT-X-KEY -> hook caps. Shield
+                    # mới (2026-12) không còn #EXT-X-KEY, chờ caps chỉ tốn 30s/ep.
                     m3u8_text = None
                     decoded = False
-                    caps = await wait_shield_caps(tab_play)
+                    raw0 = await fetch_text(tab_play, m3u8_url)
+                    caps = None
+                    if isinstance(raw0, str) and "#EXT-X-KEY" in raw0:
+                        caps = await wait_shield_caps(tab_play)
                     if caps:
                         try:
                             m3u8_text = build_shield_m3u8(caps)
@@ -852,6 +1192,25 @@ async def crawl_hls(anime_id, num_eps=DEFAULT_NUM_EPS, attach=True):
                             print(f"  [!]    giải Shield thất bại ({e})", flush=True)
                     if m3u8_text is None:
                         m3u8_text = await build_m3u8(tab_play, m3u8_url)
+                        # Manifest còn URL /chunks/ (Shield mới): nhờ chính
+                        # player đổi sang lh3 rồi ghép lại.
+                        if _manifest_problems(m3u8_text):
+                            urls = await capture_segment_urls(tab_play, m3u8_text)
+                            n_seg = len(_frag_starts(m3u8_text))
+                            if len(urls) == n_seg:
+                                rebuilt = rebuild_manifest(m3u8_text, urls)
+                                first = next((l.strip() for l in rebuilt.splitlines()
+                                              if l.strip() and not l.startswith("#")), None)
+                                chk = check_payload(first) if first else {}
+                                if chk.get("ok"):
+                                    m3u8_text = rebuilt
+                                else:
+                                    print(f"  [!]    segment tải về không phát được "
+                                          f"({chk.get('why')})", flush=True)
+                                    m3u8_text = None
+                            else:
+                                print(f"  [!]    player chỉ tải {len(urls)}/{n_seg} "
+                                      f"segment", flush=True)
                     if not decoded and _shield_warn(m3u8_text):
                         # caps rỗng -> avs-loader chưa chạy trên lần load này,
                         # manifest vẫn mã hoá là dữ liệu hỏng — load lại thử lại.
@@ -868,6 +1227,13 @@ async def crawl_hls(anime_id, num_eps=DEFAULT_NUM_EPS, attach=True):
             if m3u8_text is None:
                 fail += 1
                 print(f"  [MISS] tập {ep}: {last_err} (thử {attempt} lần)", flush=True)
+                continue
+
+            probs = _manifest_problems(m3u8_text)
+            if probs:
+                fail += 1
+                print(f"  [MISS] tập {ep}: manifest không dùng được — "
+                      + "; ".join(probs), flush=True)
                 continue
 
             ep_id = x["id"]
@@ -899,6 +1265,127 @@ async def crawl_hls(anime_id, num_eps=DEFAULT_NUM_EPS, attach=True):
         stop_browser(browser, debug_port)
 
 
+def _sa_access_token(keyfile="r3fire.json"):
+    """Access token Google từ service account (JWT RS256 -> oauth2), không cần
+    google-auth: chỉ cryptography + requests (đã có trong deps)."""
+    import time as _t
+    import requests
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    sa = json.load(open(keyfile))
+    now = int(_t.time())
+    header = {"alg": "RS256", "typ": "JWT"}
+    claims = {
+        "iss": sa["client_email"],
+        "scope": "https://www.googleapis.com/auth/devstorage.read_write",
+        "aud": "https://oauth2.googleapis.com/token",
+        "iat": now, "exp": now + 3600,
+    }
+
+    def _b64(d):
+        raw = json.dumps(d, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    signing_input = f"{_b64(header)}.{_b64(claims)}".encode()
+    key = serialization.load_pem_private_key(sa["private_key"].encode(), password=None)
+    sig = key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+    jwt = signing_input.decode() + "." + base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+    r = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+              "assertion": jwt},
+        timeout=30,
+    )
+    r.raise_for_status()
+    return r.json()["access_token"]
+
+
+def upload_to_storage(path, name, bucket="r3fire.appspot.com", keyfile="r3fire.json"):
+    """Đẩy file mp4 lên Firebase Storage, trả URL phát được công khai.
+
+    Firebase Storage mặc định không cho đọc ẩn danh; object đọc được công khai
+    qua URL ?alt=media&token=<firebaseStorageDownloadTokens>. Token đó set bằng
+    metadata sau khi upload (predefinedAcl publicRead hay bị uniform access chặn).
+    """
+    import urllib.parse
+    import uuid
+    import requests
+
+    tok = _sa_access_token(keyfile)
+    obj = name.lstrip("/")
+    with open(path, "rb") as f:
+        r = requests.post(
+            f"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o",
+            params={"uploadType": "media", "name": obj},
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "video/mp4"},
+            data=f, timeout=900,
+        )
+    r.raise_for_status()
+    dl = str(uuid.uuid4())
+    r = requests.patch(
+        f"https://storage.googleapis.com/storage/v1/b/{bucket}/o/"
+        + urllib.parse.quote(obj, safe=""),
+        headers={"Authorization": f"Bearer {tok}"},
+        json={"metadata": {"firebaseStorageDownloadTokens": dl}}, timeout=60,
+    )
+    r.raise_for_status()
+    return (f"https://firebasestorage.googleapis.com/v0/b/{bucket}/o/"
+            + urllib.parse.quote(obj, safe="") + f"?alt=media&token={dl}")
+
+
+async def download_hls(anime_id, num_eps=DEFAULT_NUM_EPS, out_dir="downloads", upload=False):
+    """Tải các tập mới nhất thành file mp4 (dùng khi payload đã bị mã hoá)."""
+    anime_id = str(anime_id)
+    row = read_sheet_row(anime_id)
+    if not row or "animevietsub" not in (row.get("url") or ""):
+        print("Không có URL animevietsub cho id", anime_id)
+        return
+    name = row.get("name") or anime_id
+    browser = await start_browser(DEBUG_PORT)
+    try:
+        tab = await crawl_tab(browser, DEBUG_PORT)
+        await tab.get(row["url"])
+        if not await wait_cf(tab):
+            raise RuntimeError("Không qua CF animevietsub")
+        await ensure_episode_list(tab, anime_id)
+        eps = await list_episodes(tab)
+        eps.sort(key=ep_sort_key, reverse=True)
+        if num_eps:
+            eps = eps[:int(num_eps)]
+        ok = fail = 0
+        for x in eps:
+            ep = x["ep"]
+            fname = f"{anime_id}-{ep:02d}.mp4" if isinstance(ep, int) else f"{anime_id}-{ep}.mp4"
+            try:
+                await tab.get(x["href"])
+                if not await wait_cf(tab):
+                    raise RuntimeError("không qua CF trang tập")
+                frame = await open_player_frame(tab)
+                if frame is None:
+                    raise RuntimeError("không thấy iframe player")
+                if not await wait_cf(frame) or not await wait_jwplayer(frame):
+                    raise RuntimeError("không qua CF/jwplayer trang player")
+                path, info = await download_episode_file(frame, out_dir, fname)
+                ok += 1
+                print(f"  [OK]   tập {ep}: {path} ({info['bytes']} byte, "
+                      f"{info['meta']['duration']:.0f}s, "
+                      f"{info['meta']['w']}x{info['meta']['h']})", flush=True)
+                if upload:
+                    try:
+                        url = upload_to_storage(path, f"anime/{anime_id}/{fname}")
+                        print(f"         -> {url}", flush=True)
+                    except Exception as e:
+                        fail += 1
+                        print(f"  [UPLOAD LỖI] tập {ep}: {e}", flush=True)
+            except Exception as e:
+                fail += 1
+                print(f"  [MISS] tập {ep}: {e}", flush=True)
+        print(f"\nTổng: {len(eps)} tập | OK {ok} | miss {fail}", flush=True)
+    finally:
+        stop_browser(browser, DEBUG_PORT)
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "probe"
     if cmd == "probe":
@@ -906,6 +1393,12 @@ def main():
     elif cmd == "crawl":
         num = sys.argv[3] if len(sys.argv) > 3 else DEFAULT_NUM_EPS
         uc.loop().run_until_complete(crawl_hls(sys.argv[2], num))
+    elif cmd == "file":
+        rest = [a for a in sys.argv[3:] if not a.startswith("--")]
+        num = rest[0] if rest else DEFAULT_NUM_EPS
+        out = rest[1] if len(rest) > 1 else "downloads"
+        up = "--upload" in sys.argv
+        uc.loop().run_until_complete(download_hls(sys.argv[2], num, out, upload=up))
     else:
         print(__doc__)
 
